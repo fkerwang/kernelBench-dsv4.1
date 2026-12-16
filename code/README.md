@@ -7,7 +7,7 @@
 | [bench_dsv41_grouped_gemm.py](bench_dsv41_grouped_gemm.py) | [1. Grouped GEMM](../docs/1-grouped-gemm.md) | 单卡 `python` |
 | [bench_dsv41_ep.py](bench_dsv41_ep.py) | [2. DeepEP dispatch / combine](../docs/2-deepep.md) | `torchrun`，EP 大小 = 进程数 |
 | [bench_dsv41_vllm_moe.py](bench_dsv41_vllm_moe.py) | [3. vLLM 融合 MoE 层](../docs/3-vllm-moe.md) | `torchrun`，EP 大小 = 进程数 |
-| [bench_dsv41_sparse_mla.py](bench_dsv41_sparse_mla.py) | [4. DSA / SWA sparse MLA](../docs/4-sparse-mla.md)（DeepSeek-V4.1-Flash 形状） | 单卡 `python` |
+| [bench_dsv41_sparse_mla.py](bench_dsv41_sparse_mla.py) | [4. CSA / SWA sparse MQA](../docs/4-sparse-mla.md)（DeepSeek-V4.1-Flash） | 单卡 `python` |
 
 ## 常用命令
 
@@ -23,8 +23,8 @@ torchrun --nproc_per_node 8 bench_dsv41_ep.py --mode ll --impl 模块名:工厂�
 # vLLM 融合 MoE：--pf deepep_ht | deepep_ll，--experts triton | cutlass | deep_gemm
 torchrun --nproc_per_node 8 bench_dsv41_vllm_moe.py --pf deepep_ll --experts deep_gemm --csv vm_ll.csv
 
-# DSA / SWA sparse MLA：--mode dsa | swa；--dtype bf16 | fp8
-python bench_dsv41_sparse_mla.py --impl 模块名:函数名 --csv dsa.csv
+# CSA / SWA sparse MQA：--mode csa（K=640）| swa（K=128）；--dtype bf16 | fp8
+python bench_dsv41_sparse_mla.py --impl 模块名:函数名 --csv csa.csv
 python bench_dsv41_sparse_mla.py --mode swa --impl 模块名:函数名 --csv swa.csv
 ```
 

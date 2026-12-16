@@ -1,23 +1,23 @@
 # 0. 总览
 
-> 本仓库的四个测例来自 **DeepSeek-V4.1-Flash-1017** 同一套 `config.json`（`text_config`）：一层 MoE（第 1–3 篇：Grouped GEMM `bench_dsv41_grouped_gemm.py`、DeepEP dispatch / combine `bench_dsv41_ep.py`、vLLM 融合 MoE 层 `bench_dsv41_vllm_moe.py`），以及注意力层的 DSA / SWA sparse MLA kernel（第 4 篇，`bench_dsv41_sparse_mla.py`）。配置与测例对应见 0.1。
+> 本仓库的四个测例来自 **DeepSeek-V4.1-Flash-1017** 同一套 `config.json`（`text_config`）：一层 MoE（第 1–3 篇：Grouped GEMM `bench_dsv41_grouped_gemm.py`、DeepEP dispatch / combine `bench_dsv41_ep.py`、vLLM 融合 MoE 层 `bench_dsv41_vllm_moe.py`），以及注意力层的 **CSA / SWA** sparse MQA kernel（第 4 篇，`bench_dsv41_sparse_mla.py`）。配置与测例对应见 0.1。
 >
 > 代码仅供参考：可根据自己的软件栈和硬件实际情况改写调用方式（框架、设备、接口、启动方式都可以换），只需对齐以下四点，测得的 latency 即可横向比较：
 > - 核心计算逻辑：各测例的「内部计算逻辑」一节（1.3、2.3、3.3、4.3），不允许任何额外的内部量化或降低累加精度；
-> - 采样方式：输入数据、路由 / topk_ids 和每卡 token 数（sparse MLA 为 query len）的生成方式（MoE 测例的每卡 token 数见 0.2，输入与路由采样见各测例的「输入构建」）；
-> - 均衡度：MoE 路由的专家负载分布（默认均匀，可选 Zipf 热点）和 sparse MLA 的 topk_ids 分布（DSA 随机、SWA 连续窗口）都不得改成对自己有利的分布；
+> - 采样方式：输入数据、路由 / topk_ids 和每卡 token 数（sparse MQA 为 query len）的生成方式（MoE 测例的每卡 token 数见 0.2，输入与路由采样见各测例的「输入构建」）；
+> - 均衡度：MoE 路由的专家负载分布（默认均匀，可选 Zipf 热点）和 CSA/SWA 的 topk_ids 分布（压缩段随机、窗口连续；CSA 为 512+128 拼接）都不得改成对自己有利的分布；
 > - 精度：与参考实现比对的误差口径和阈值（各测例的通过条件）。
 >
-> 文档结构：本页为总览（配置与测试范围、profiler 补充列）；第 1–3 篇是三个 MoE 测例，第 4 篇是 sparse MLA 测例。参考代码在 code/ 目录，仅供参考，口径以文档为准。
+> 文档结构：本页为总览；第 1–3 篇 MoE，第 4 篇 CSA/SWA。参考代码在 code/，口径以文档为准。
 
 ## 0.1 模型与测例对应
 
-下表取自 DeepSeek-V4.1-Flash-1017 的 `config.json` / `text_config`（见 [cfg/DeepSeek-V4.1-Flash-1017.json](../cfg/DeepSeek-V4.1-Flash-1017.json)）。注意力是 MQA（`head_dim` 512 = nope 448 + rope 64）加滑动窗口，压缩层再叠加 indexer 选出的 `index_topk` 个压缩 KV；MoE 是路由专家 + 1 个共享专家。
+下表取自 DeepSeek-V4.1-Flash-1017 的 `config.json` / `text_config`（见 [cfg/DeepSeek-V4.1-Flash-1017.json](../cfg/DeepSeek-V4.1-Flash-1017.json)）。注意力是 **CSA**（Compressed Sparse Attention）：MQA `head_dim` 512，每层 SWA 128；`compress_ratio∈{1,2}` 的层在同一次 attention 里再加 indexer 选出的 512 条压缩 KV（合计 K=640）。MoE 为路由专家 + 1 个共享专家。
 
 <table>
   <colgroup><col width="220"/><col width="420"/></colgroup>
   <thead><tr><th>字段</th><th>DeepSeek-V4.1-Flash-1017</th></tr></thead>
-  <tbody><tr><td>architectures</td><td>DeepseekV41ForCausalLM（多模态，含 vision_config；测例只用 text_config）</td></tr><tr><td>hidden_size / 层数</td><td>5120 / 40</td></tr><tr><td>注意力</td><td>每层 SWA 窗口 128；compress_ratio∈{0,1,2}；index_topk 512；64 query 头</td></tr><tr><td>MQA latent</td><td>head_dim 512（nope 448 + rope 64）；V = 448</td></tr><tr><td>路由专家 / top-k</td><td>384 / 6</td></tr><tr><td>moe_intermediate_size</td><td>2304</td></tr><tr><td>checkpoint 量化</td><td>FP8 e4m3，权重 block 32×32，UE8M0 scale；expert_dtype fp4</td></tr><tr><td><b>本仓库测例</b></td><td><b>第 1–3 篇 MoE（0.2）+ 第 4 篇 sparse MLA（0.3）</b></td></tr></tbody>
+  <tbody><tr><td>architectures</td><td>DeepseekV41ForCausalLM（多模态；测例只用 text_config）</td></tr><tr><td>hidden_size / 层数</td><td>5120 / 40</td></tr><tr><td>注意力</td><td>CSA：SWA 128 +（压缩层）index_topk 512 → K=640；纯 SWA 层仅 128；64 头</td></tr><tr><td>MQA latent</td><td>head_dim 512（nope 448 + rope 64）；V = 512</td></tr><tr><td>路由专家 / top-k</td><td>384 / 6</td></tr><tr><td>moe_intermediate_size</td><td>2304</td></tr><tr><td>checkpoint 量化</td><td>FP8 e4m3，权重 block 32×32，UE8M0；expert_dtype fp4</td></tr><tr><td><b>本仓库测例</b></td><td><b>第 1–3 篇 MoE（0.2）+ 第 4 篇 CSA/SWA（0.3）</b></td></tr></tbody>
 </table>
 
 ## 0.2 MoE 配置与测试范围（第 1–3 篇）
@@ -54,12 +54,12 @@ decode 场景开 MTP（投机解码），每个用户每步要验证 1 + MTP 个
 
 ## 0.3 注意力层与测试范围（第 4 篇）
 
-DeepSeek-V4.1 每层都有 sliding-window 注意力（窗口 128）；`compress_ratio > 0` 的层还会对压缩 KV 做 indexer，每 query 保留 `index_topk=512` 个位置。DSA 与 SWA 共用同一个 sparse gather MLA kernel，只是 topk_ids 的来源不同。prefill 和 decode 也是同一个 kernel，只差 query token 数，所以第 4 篇按 query len 4–32K 扫描，不用 0.2 的 MTP 口径。
+DeepSeek-V4.1 用的是 **CSA**，不是 hy4 的 DSA：压缩 KV 的 top-512 与本层 SWA 128 **拼进同一次** sparse attention（生产路径 indices 长 640，`d_v=512`）。`compress_ratio==0` 的层只有 SWA。第 4 篇按 query len 4–32K 扫描，不用 0.2 的 MTP 口径。
 
 <table>
   <colgroup><col width="170"/><col width="380"/><col width="190"/></colgroup>
   <thead><tr><th>步骤</th><th>操作</th><th>位置</th></tr></thead>
-  <tbody><tr><td>① Q 投影</td><td>q_a / q_b 低秩投影，得到 512 维 Q（含 rope）</td><td>GEMM，不在本测试</td></tr><tr><td>② KV 写入</td><td>wkv 产生 512 维 latent，写入分页 / 窗口 KV cache</td><td>不在本测试</td></tr><tr><td>③ topk_ids</td><td>DSA：indexer 选 top-512 压缩位置；SWA：最近 128 个位置</td><td>不在本测试</td></tr><tr><td>④ sparse MLA</td><td>按 topk_ids gather KV，QKᵀ、带 sink 的 softmax、PV（V=448）</td><td>本文 bench_dsv41_sparse_mla.py</td></tr><tr><td>⑤ 输出投影</td><td>分组 o_proj（o_groups=8）</td><td>GEMM，不在本测试</td></tr></tbody>
+  <tbody><tr><td>① Q 投影</td><td>q_lora → 64 头 × 512</td><td>GEMM，不在本测试</td></tr><tr><td>② KV 写入</td><td>本层 SWA cache；压缩 KV 由 kv_source 层生产并跨层复用</td><td>不在本测试</td></tr><tr><td>③ topk_ids</td><td>CSA：indexer top-512 + SWA 128；纯 SWA：仅 128</td><td>不在本测试</td></tr><tr><td>④ sparse MQA</td><td>按 topk_ids gather，QKᵀ / softmax / PV（V=512）</td><td>本文 bench_dsv41_sparse_mla.py</td></tr><tr><td>⑤ 输出投影</td><td>分组 o_proj（o_groups=8）</td><td>GEMM，不在本测试</td></tr></tbody>
 </table>
 
 ## 0.4 profiler 补充列（ncu / msprof 更细粒度算子特征）

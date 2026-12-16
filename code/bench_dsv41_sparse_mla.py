@@ -1,24 +1,25 @@
-"""DSA / SWA sparse-MLA attention benchmark (dsv4.1-flash shapes).
+"""CSA / SWA sparse-MQA attention benchmark (DeepSeek-V4.1-Flash shapes).
 
-Source model: DeepSeek-V4.1-Flash-1017 (DeepseekV41ForCausalLM).
-Every layer has a sliding window (128); layers with compress_ratio>0 also gather
-index_topk=512 compressed KV positions. Both modes use 64 query heads.
+Source model: DeepSeek-V4.1-Flash-1017 (DeepseekV41ForCausalLM). Attention is
+CSA (Compressed Sparse Attention), not hy4-flash DSA:
+  - compress_ratio==0 layers: pure SWA (window 128)
+  - compress_ratio in {1,2} layers: one kernel sees index_topk=512 compressed
+    KV positions PLUS the SWA window 128 → K=640 indices total
+  - 64 query heads, head_dim / V = 512 (nope 448 + rope 64 in the K/Q layout)
 
 Each query token gathers its own top-k KV rows from a paged latent KV cache,
 computes softmax(Q·Kᵀ/sqrt(512)) with an optional attention sink, and returns
-the weighted sum of the first 448 nope dims (V).
+the weighted sum of all 512 dims (V == K).
 
-Default DSA matrix: q_len 4..32K, kv_seqlen 16384, topk 512, 64 query heads,
-page_size 64/128/256. q_len is num_batch: one query token per batch, each batch
-its own sequence with its own page table (as in the business `_build_inputs`).
-SWA uses the same kernel with the last 128 positions as indices, also 64 heads.
-FLOPs and bytes count all topk slots, including the invalid (-1) ones.
+Default CSA matrix: q_len 4..32K, kv_seqlen 16384, topk 640, 64 query heads,
+page_size 64/128/256. SWA-only mode uses the last 128 positions.
+FLOPs and bytes count all topk slots, including invalid (-1) ones.
 
 Usage:
-    python bench_dsv41_sparse_mla.py                      # full DSA matrix, torch reference
-    python bench_dsv41_sparse_mla.py --mode swa           # SWA matrix (window 128, 64 heads)
+    python bench_dsv41_sparse_mla.py                      # full CSA matrix (K=640)
+    python bench_dsv41_sparse_mla.py --mode swa           # pure SWA (window 128)
     python bench_dsv41_sparse_mla.py --impl my_mod:my_fn  # benchmark a vendor kernel
-    python bench_dsv41_sparse_mla.py --dtype fp8 --impl my_mod:my_fn  # FP8 Q + FP8 KV
+    python bench_dsv41_sparse_mla.py --dtype fp8 --impl my_mod:my_fn
     python bench_dsv41_sparse_mla.py --q-lens 4 64 --page-sizes 64 --csv out.csv
 
 A vendor kernel must have the same signature and output as `ref_sparse_mla`:
@@ -26,8 +27,7 @@ A vendor kernel must have the same signature and output as `ref_sparse_mla`:
 
 --dtype bf16 (default): Q [num_batch, h_q, 512] and kvcache [blocks, page_size, 512]
 are BF16. --dtype fp8: Q and KV are both FP8 in the 512-byte uniform e4m3 layout
-(448 nope + 64 rope, DeepSeekV4UniformFP8KVPool); out stays BF16 [num_batch, h_q, 448].
-The fp8 reference runs on the dequantized inputs, so the check measures the kernel itself.
+(448 nope + 64 rope); out stays BF16 [num_batch, h_q, 512].
 """
 
 import argparse
@@ -40,22 +40,20 @@ import time
 import torch
 import torch.nn.functional as F
 
-QK_DIM = 512  # nope 448 + rope 64 (DeepSeek-V4.1 head_dim)
-V_DIM = 448   # V == nope dims (first 448 of K)
+QK_DIM = 512  # head_dim = nope 448 + rope 64
+V_DIM = 512   # CSA/MQA: V uses full head_dim (matches deepklox / megatron d_v=512)
+INDEX_TOPK = 512   # compressed-KV sparse count (config.index_topk)
+SWA_WINDOW = 128   # config.sliding_window
+CSA_TOPK = INDEX_TOPK + SWA_WINDOW  # 640: compressed + window, one kernel
 
 DEFAULT_Q_LENS = [4, 8, 16, 32, 64, 128, 512, 1024, 4096, 8192, 16384, 32768]
 DEFAULT_PAGE_SIZES = [64, 128, 256]
-FP8_BYTES = 512  # uniform FP8: 448 e4m3 nope + 64 e4m3 rope (DeepSeekV4UniformFP8KVPool)
+FP8_BYTES = 512  # uniform FP8: 448 e4m3 nope + 64 e4m3 rope
 FP8_MAX = 448.0
 
 
 def quantize_ds_mla(x):
-    """[..., 512] -> uint8 [..., 512] uniform e4m3 (nope 448 + rope 64).
-
-    Matches DeepSeekV4UniformFP8KVPool: contiguous e4m3, scales supplied outside
-    the cache. For the bench we bake a single global scale of 1 into the values
-    (inputs are already N(0,1)/sqrt(512) so they fit e4m3).
-    """
+    """[..., 512] -> uint8 [..., 512] uniform e4m3 (nope 448 + rope 64)."""
     return x.float().clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
 
 
@@ -71,7 +69,7 @@ def _softmax_with_sink(P, sink_logit, *, dim=-1):
 
 
 def naive_sparse_mla(Q, kvcache, block_ids, topk_ids, sink_weight=None, block_size=64):
-    """Reference from the business spec: one query token per loop iteration."""
+    """Reference: one query token per loop iteration."""
     num_batch, num_head_q = Q.shape[0], Q.shape[1]
     if Q.dtype == torch.uint8:
         Q, kvcache = dequantize_ds_mla(Q), dequantize_ds_mla(kvcache)
@@ -122,16 +120,15 @@ def ref_sparse_mla(Q, kvcache, block_ids, topk_ids, sink_weight=None, block_size
     return out
 
 
-def make_inputs(num_batch, kv_seqlen, topk, num_heads, page_size, device, mode="dsa",
-                invalid_frac=0.1, seed=41, dtype="bf16"):
-    """Inputs as in the business harness `_build_inputs`: one query token per batch,
-    each batch its own sequence of kv_seqlen tokens with its own random page table.
+def make_inputs(num_batch, kv_seqlen, topk, num_heads, page_size, device, mode="csa",
+                invalid_frac=0.1, seed=41, dtype="bf16",
+                index_topk=INDEX_TOPK, swa_window=SWA_WINDOW):
+    """One query token per batch; each batch its own kv_seqlen sequence + page table.
 
-    The physical pool holds 2x the pages one sequence needs; each batch maps its
-    kv_seqlen/page_size logical pages to a random subset of that pool.
-    dsa: topk_ids = randint(0, kv_seqlen) (repeats allowed), invalid_frac of them -1.
-    swa: topk_ids = the last `topk` positions of the sequence (sliding window).
-    dtype="fp8": Q and kvcache are the BF16 tensors quantized with `quantize_ds_mla`.
+    csa: first `index_topk` slots = random compressed-KV positions (invalid_frac → -1);
+         last `swa_window` slots = sliding-window positions (always valid). topk must be
+         index_topk + swa_window (default 640).
+    swa: topk_ids = the last `topk` positions (pure sliding window; default topk=128).
     """
     assert kv_seqlen % page_size == 0, "kv_seqlen must be a multiple of page_size"
     torch.manual_seed(seed)
@@ -139,7 +136,6 @@ def make_inputs(num_batch, kv_seqlen, topk, num_heads, page_size, device, mode="
     max_blocks = max(num_blocks_total * 2, 1)
     kvcache = torch.randn(max_blocks, page_size, QK_DIM, dtype=torch.bfloat16,
                           device=device) / math.sqrt(QK_DIM)
-    # Per-batch random page table, vectorized randperm(max_blocks)[:num_blocks_total].
     block_ids = torch.empty(num_batch, num_blocks_total, dtype=torch.int32, device=device)
     for s in range(0, num_batch, 4096):
         e = min(s + 4096, num_batch)
@@ -149,11 +145,17 @@ def make_inputs(num_batch, kv_seqlen, topk, num_heads, page_size, device, mode="
     if mode == "swa":
         window = torch.arange(kv_seqlen - topk, kv_seqlen, dtype=torch.int32, device=device)
         topk_ids = window.unsqueeze(0).expand(num_batch, topk).contiguous()
-    else:
-        topk_ids = torch.randint(0, kv_seqlen, (num_batch, topk), dtype=torch.int32, device=device)
+    elif mode == "csa":
+        assert topk == index_topk + swa_window, (
+            f"CSA topk must be index_topk+swa_window={index_topk + swa_window}, got {topk}")
+        sparse = torch.randint(0, kv_seqlen, (num_batch, index_topk), dtype=torch.int32, device=device)
         if invalid_frac > 0:
-            mask = torch.rand(topk_ids.shape, device=device) < invalid_frac
-            topk_ids = torch.where(mask, torch.full_like(topk_ids, -1), topk_ids)
+            mask = torch.rand(sparse.shape, device=device) < invalid_frac
+            sparse = torch.where(mask, torch.full_like(sparse, -1), sparse)
+        window = torch.arange(kv_seqlen - swa_window, kv_seqlen, dtype=torch.int32, device=device)
+        topk_ids = torch.cat([sparse, window.unsqueeze(0).expand(num_batch, swa_window)], dim=1)
+    else:
+        raise ValueError(f"unknown mode {mode}")
     sink = torch.randn(num_heads, dtype=torch.float32, device=device)
     if dtype == "fp8":
         Q, kvcache = quantize_ds_mla(Q), quantize_ds_mla(kvcache)
@@ -184,8 +186,6 @@ def time_kernel(fn, args, device, warmup, iters, flush_mb=256):
 
 
 def accuracy(out, ref):
-    """Cosine similarity and relative L2 error; cosine alone misses a uniform
-    scale error such as a dropped sink."""
     a, b = out.float().flatten(), ref.float().flatten()
     cos = F.cosine_similarity(a, b, dim=0).item()
     rel = ((a - b).norm() / b.norm()).item()
@@ -202,18 +202,18 @@ def load_impl(spec):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--impl", default="ref", help="'ref' or module:function of the kernel under test")
-    ap.add_argument("--mode", choices=["dsa", "swa"], default="dsa",
-                    help="dsa: random top-k indices; swa: sliding-window indices")
+    ap.add_argument("--mode", choices=["csa", "swa"], default="csa",
+                    help="csa: compressed top-512 + SWA 128 (K=640); swa: window only")
     ap.add_argument("--q-lens", type=int, nargs="+", default=DEFAULT_Q_LENS)
     ap.add_argument("--page-sizes", type=int, nargs="+", default=DEFAULT_PAGE_SIZES)
     ap.add_argument("--kv-seqlen", type=int, default=16384)
-    ap.add_argument("--topk", type=int, help="indices per query (default: 512 dsa index_topk, 128 swa window)")
-    ap.add_argument("--num-heads", type=int, help="query heads (default: 64 for both DSA and SWA)")
+    ap.add_argument("--topk", type=int, help="indices per query (default: 640 csa, 128 swa)")
+    ap.add_argument("--num-heads", type=int, default=64, help="query heads (default: 64)")
     ap.add_argument("--dtype", choices=["bf16", "fp8"], default="bf16",
-                    help="bf16: BF16 Q and KV; fp8: Q and KV both FP8 (512-byte uniform e4m3 layout)")
+                    help="bf16: BF16 Q and KV; fp8: Q and KV both FP8 (512-byte uniform e4m3)")
     ap.add_argument("--sink", action="store_true", help="pass a random sink_weight [h_q]")
     ap.add_argument("--invalid-frac", type=float, default=0.1,
-                    help="fraction of DSA topk_ids set to -1 (invalid)")
+                    help="fraction of CSA compressed-KV topk_ids set to -1 (invalid)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--warmup", type=int, default=10)
     ap.add_argument("--iters", type=int, default=100)
@@ -221,13 +221,11 @@ def main():
                     help="query rows checked against naive_sparse_mla (0 = skip)")
     ap.add_argument("--min-cos", type=float, default=0.999)
     ap.add_argument("--max-rel-err", type=float,
-                    help="default 0.02 for bf16, 0.05 for fp8 (allows FP8 softmax probabilities)")
+                    help="default 0.02 for bf16, 0.05 for fp8")
     ap.add_argument("--csv", help="write results to this CSV file")
     args = ap.parse_args()
     if args.topk is None:
-        args.topk = 512 if args.mode == "dsa" else 128
-    if args.num_heads is None:
-        args.num_heads = 64  # dsv4.1-flash: same head count for DSA and SWA
+        args.topk = CSA_TOPK if args.mode == "csa" else SWA_WINDOW
     if args.max_rel_err is None:
         args.max_rel_err = 0.02 if args.dtype == "bf16" else 0.05
 
