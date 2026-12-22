@@ -23,9 +23,11 @@ torchrun --nproc_per_node 8 bench_dsv41_ep.py --mode ll --impl 模块名:工厂�
 # vLLM 融合 MoE：--pf deepep_ht | deepep_ll，--experts triton | cutlass | deep_gemm
 torchrun --nproc_per_node 8 bench_dsv41_vllm_moe.py --pf deepep_ll --experts deep_gemm --csv vm_ll.csv
 
-# CSA / SWA sparse MQA：--mode csa（K=640）| swa（K=128）；--dtype bf16 | fp8
+# CSA / SWA sparse MQA：--phase prefill（默认）| decode；--mode csa（K=640）| swa（K=128）
+# --sink 默认开，--no-sink 关闭。prefill 是 gather 后的单 pool workspace。
 python bench_dsv41_sparse_mla.py --impl 模块名:函数名 --csv csa.csv
 python bench_dsv41_sparse_mla.py --mode swa --impl 模块名:函数名 --csv swa.csv
+python bench_dsv41_sparse_mla.py --phase decode --q-lens 4 64 --page-sizes 64
 ```
 
 不传 `--impl` 时跑脚本自带的参考实现。非 CUDA 设备：Grouped GEMM、DeepEP 与 sparse MLA 脚本用 `--device` 指定（如 `npu`，需对应 torch 插件），DeepEP 脚本另用 `--backend` 指定通信后端（如 `hccl`）；vLLM 融合 MoE 测例走对应硬件的 vLLM 插件（如 vllm-ascend），用 `--experts-class` 接入。

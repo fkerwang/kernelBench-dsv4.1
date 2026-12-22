@@ -12,7 +12,7 @@
 
 ## 0.1 模型与测例对应
 
-下表取自 DeepSeek-V4.1-Flash-1017 的 `config.json` / `text_config`（见 [cfg/DeepSeek-V4.1-Flash-1017.json](../cfg/DeepSeek-V4.1-Flash-1017.json)）。注意力是 **CSA**（Compressed Sparse Attention）：MQA `head_dim` 512，每层 SWA 128；`compress_ratio∈{1,2}` 的层在同一次 attention 里再加 indexer 选出的 512 条压缩 KV（合计 K=640）。MoE 为路由专家 + 1 个共享专家。
+下表取自 DeepSeek-V4.1-Flash-1017 的 `config.json` / `text_config`（见 [cfg/DeepSeek-V4.1-Flash-1017.json](../cfg/DeepSeek-V4.1-Flash-1017.json)）。注意力是 **CSA**（Compressed Sparse Attention）：MQA `head_dim` 512，每层 SWA 128；`compress_ratio∈{1,2}` 的层在同一次 attention 里再加 indexer 选出的 512 条压缩 KV（`combine_topk_swa_indices` 后 K=640）。Prefill 与 decode 用不同 kernel。MoE 为路由专家 + 1 个共享专家。
 
 <table>
   <colgroup><col width="220"/><col width="420"/></colgroup>
@@ -54,12 +54,12 @@ decode 场景开 MTP（投机解码），每个用户每步要验证 1 + MTP 个
 
 ## 0.3 注意力层与测试范围（第 4 篇）
 
-DeepSeek-V4.1 用的是 **CSA**，不是 hy4 的 DSA：压缩 KV 的 top-512 与本层 SWA 128 **拼进同一次** sparse attention（生产路径 indices 长 640，`d_v=512`）。`compress_ratio==0` 的层只有 SWA。第 4 篇按 query len 4–32K 扫描，不用 0.2 的 MTP 口径。
+DeepSeek-V4.1 用的是 **CSA**，不是 hy4 的 DSA。KV 是两套分页 pool：本层 SWA，以及由 kv_source 层生产、跨层复用的压缩 KV。`compress_ratio∈{1,2}` 时 prefill 用 `combine_topk_swa_indices` 把 top-512 与 SWA 128 合成 K=640，再走 `flash_mla_sparse_fwd`；decode 走 `flash_mla_with_kvcache`（直接读两套 cache）。两条路径都要 `attn_sink` 和 `topk_length`。`compress_ratio==0` 的层只有 SWA。第 4 篇按 query len 4–32K 扫描，不用 0.2 的 MTP 口径。bench 的 prefill 单 pool 是 gather 之后的 BF16 workspace，不是分页 FP8 原布局（SM90 V4 584 B / SM100 MXFP8 528 B）。细节见第 4 篇和 [4-align-notes.md](4-align-notes.md)。
 
 <table>
   <colgroup><col width="170"/><col width="380"/><col width="190"/></colgroup>
   <thead><tr><th>步骤</th><th>操作</th><th>位置</th></tr></thead>
-  <tbody><tr><td>① Q 投影</td><td>q_lora → 64 头 × 512</td><td>GEMM，不在本测试</td></tr><tr><td>② KV 写入</td><td>本层 SWA cache；压缩 KV 由 kv_source 层生产并跨层复用</td><td>不在本测试</td></tr><tr><td>③ topk_ids</td><td>CSA：indexer top-512 + SWA 128；纯 SWA：仅 128</td><td>不在本测试</td></tr><tr><td>④ sparse MQA</td><td>按 topk_ids gather，QKᵀ / softmax / PV（V=512）</td><td>本文 bench_dsv41_sparse_mla.py</td></tr><tr><td>⑤ 输出投影</td><td>分组 o_proj（o_groups=8）</td><td>GEMM，不在本测试</td></tr></tbody>
+  <tbody><tr><td>① Q 投影</td><td>q_lora → 64 头 × 512</td><td>GEMM，不在本测试</td></tr><tr><td>② KV 写入</td><td>本层 SWA cache；压缩 KV 由 kv_source 层生产并跨层复用。两套 pool</td><td>不在本测试</td></tr><tr><td>③ topk_ids</td><td>CSA：indexer top-512 + SWA 128，combine 成 K=640 与 topk_length；纯 SWA：仅 128</td><td>不在本测试</td></tr><tr><td>④ sparse MQA</td><td>prefill：gather 后 flash_mla_sparse_fwd；decode：flash_mla_with_kvcache 读两套 cache。都带 attn_sink。QKᵀ / softmax / PV（V=512）</td><td>本文 bench_dsv41_sparse_mla.py（--phase prefill|decode）</td></tr><tr><td>⑤ 输出投影</td><td>分组 o_proj（o_groups=8）</td><td>GEMM，不在本测试</td></tr></tbody>
 </table>
 
 ## 0.4 profiler 补充列（ncu / msprof 更细粒度算子特征）
