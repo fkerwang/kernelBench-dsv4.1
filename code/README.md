@@ -31,3 +31,14 @@ python bench_dsv41_sparse_mla.py --phase decode --q-lens 4 64 --page-sizes 64
 ```
 
 不传 `--impl` 时跑脚本自带的参考实现。非 CUDA 设备：Grouped GEMM、DeepEP 与 sparse MLA 脚本用 `--device` 指定（如 `npu`，需对应 torch 插件），DeepEP 脚本另用 `--backend` 指定通信后端（如 `hccl`）；vLLM 融合 MoE 测例走对应硬件的 vLLM 插件（如 vllm-ascend），用 `--experts-class` 接入。
+
+## H20 official MoE kernels (same wrappers as hy4)
+
+```bash
+python bench_dsv41_grouped_gemm.py --impl dg_impl:dg_grouped --csv gg.csv
+torchrun --nproc_per_node 8 bench_dsv41_ep.py --impl deepep_impl:make_ep --csv ep.csv
+torchrun --nproc_per_node 8 bench_dsv41_vllm_moe.py --pf deepep_ll --experts deep_gemm --csv vm.csv
+```
+
+Measured hy4-shape H20 CSVs: [kernelBench-hy4/results/h20-moe](https://github.com/fkerwang/kernelBench-hy4/tree/main/results/h20-moe).
+
