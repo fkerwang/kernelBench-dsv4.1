@@ -30,3 +30,5 @@ MoE：hidden 5120、384 个路由专家、top-6、moe_intermediate 2304；专家
 ## 参考代码
 
 [code/](code/) 下的脚本是各测例的参考实现，仅作备注参考；测试口径以上面的文档为准，可按自己的软件栈改写调用方式。
+
+H20 官方 MoE 实测（5120/384/top6/2304）见 [results/h20-moe](results/h20-moe/)。

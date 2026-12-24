@@ -40,5 +40,5 @@ torchrun --nproc_per_node 8 bench_dsv41_ep.py --impl deepep_impl:make_ep --csv e
 torchrun --nproc_per_node 8 bench_dsv41_vllm_moe.py --pf deepep_ll --experts deep_gemm --csv vm.csv
 ```
 
-Measured hy4-shape H20 CSVs: [kernelBench-hy4/results/h20-moe](https://github.com/fkerwang/kernelBench-hy4/tree/main/results/h20-moe).
+dsv41-shape H20 CSVs: [../results/h20-moe](../results/h20-moe/). hy4 shapes: [kernelBench-hy4/results/h20-moe](https://github.com/fkerwang/kernelBench-hy4/tree/main/results/h20-moe).
 

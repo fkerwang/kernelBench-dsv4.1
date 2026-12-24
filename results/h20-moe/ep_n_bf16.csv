@@ -1,0 +1,9 @@
+case,op,mode,ep,tokens,dtype,latency_us,GB/s,GB/s_remote,rel_err,pass
+EP8-N-disp-bf16-T1K,dispatch,normal,8,1024,bf16,255.71,181.8,159.4,nan,yes
+EP8-N-comb-bf16-T1K,combine,normal,8,1024,bf16,243.14,191.2,167.6,0.0022,yes
+EP8-N-disp-bf16-T2K,dispatch,normal,8,2048,bf16,386.00,240.4,210.5,nan,yes
+EP8-N-comb-bf16-T2K,combine,normal,8,2048,bf16,401.25,231.3,202.5,0.0022,yes
+EP8-N-disp-bf16-T4K,dispatch,normal,8,4096,bf16,666.90,278.7,243.7,nan,yes
+EP8-N-comb-bf16-T4K,combine,normal,8,4096,bf16,738.91,251.5,220.0,0.0022,yes
+EP8-N-disp-bf16-T8K,dispatch,normal,8,8192,bf16,1247.90,297.8,260.5,nan,yes
+EP8-N-comb-bf16-T8K,combine,normal,8,8192,bf16,1376.43,269.9,236.1,0.0022,yes
